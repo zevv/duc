@@ -1,6 +1,7 @@
 #include "config.h"
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -101,58 +102,64 @@ struct duc_index_report *db_read_report(duc *duc, const char *path)
 	return report;
 }
 
-/* Return what type of DB we think this is.  Note, leveldb is a directory... */
-   
-char *duc_db_type_check(const char *path_db)
+/*
+ * The header at the start of the file of each backend that stores one
+ * file. Leveldb stores a directory.
+ */
+
+static const uint8_t kyotocabinet_header[] = {
+	0x4b, 0x43, 0x0a, 0x00, 0x10, 0x0e, 0x06, 0xb4,
+	0x31, 0x08, 0x0a, 0x04, 0x00, 0x00, 0x00, 0x00,
+};
+
+static const uint8_t lmdb_header[] = {
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0xde, 0xc0, 0xef, 0xbe, 0x01, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+static const struct {
+	const char *type;
+	size_t len;
+	const uint8_t *bytes;
+} db_headers[] = {
+	{ "kyotocabinet", sizeof kyotocabinet_header, kyotocabinet_header },
+	{ "tokyocabinet", 13, (const uint8_t *)"ToKyO CaBiNeT" },
+	{ "tkrzw",         8, (const uint8_t *)"TkrzwHDB" },
+	{ "sqlite3",      15, (const uint8_t *)"SQLite format 3" },
+	{ "lmdb",         sizeof lmdb_header, lmdb_header },
+};
+
+
+/*
+ * Return the backend that wrote the database at path_db: the name that
+ * --with-db-backend takes, or "unknown". A file that holds only part of a
+ * header is "unknown".
+ */
+
+const char *duc_db_type_check(const char *path_db)
 {
-    struct stat sb;
+	struct stat sb;
+	if(stat(path_db, &sb) != 0) return "unknown";
+	if(S_ISDIR(sb.st_mode)) return "leveldb";
+	if(!S_ISREG(sb.st_mode)) return "unknown";
 
-    stat(path_db,&sb);
+	FILE *f = fopen(path_db, "rb");
+	if(f == NULL) return "unknown";
 
-    if (S_ISREG(sb.st_mode)) {
+	uint8_t buf[MAGIC_LEN];
+	size_t len = fread(buf, 1, sizeof buf, f);
+	fclose(f);
 
-	FILE *f = fopen(path_db,"r");
-
-	if(f == NULL) {
-	    //duc_log(NULL, DUC_LOG_DBG, "Not reading configuration from '%s': %s", path, streo;
-	    return("unknown");
+	size_t i;
+	for(i=0; i<sizeof(db_headers)/sizeof(db_headers[0]); i++) {
+		size_t n = db_headers[i].len;
+		if(len >= n && memcmp(buf, db_headers[i].bytes, n) == 0) {
+			return db_headers[i].type;
+		}
 	}
-	
-	char buf[MAGIC_LEN];
-		
-	/* read first MAGIC_LEN bytes of file then look for the strings, etc for each type of DB we support. */
-	size_t len = fread(buf, 1, sizeof(buf),f);
-	
-	char kyotocabinet[] = { 0x4b,0x43,0x0a,0x0,0x10,0x0e,0x06,0xb4,0x31,0x08,0x0a,0x04,0x00,0x00,0x00,0x00 };
-	if (memcmp(buf,kyotocabinet,16) == 0) {
-	    return("kyotocabinet");
-	}
-	
-	if (strncmp(buf,"ToKyO CaBiNeT",13) == 0) {
-	    return("tokyocabinet");
-	}
-
-	if (strncmp(buf,"TkrzwHDB",8) == 0) {
-	    return("tkrzw");
-	}
-
-	if (strncmp(buf,"SQLite format 3",15) == 0) {
-	    return("sqlite3");
-	}
-	
-	char lmdb[] = { 0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x08,0x0,0x0,0x0,0x0,0x0,
-                        0xde,0xc0,0xef,0xbe,0x01,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0 };
-	if (memcmp(buf,lmdb,32) == 0) {
-	    return("lmdb");
-	}
-	
-    }
-
-    /* Check for DB_PATH that's a directory, and look in there. */
-    if (S_ISDIR(sb.st_mode)) {
-	return("leveldb");
-    }
-    return("unknown");
+	return "unknown";
 }
 
 /*

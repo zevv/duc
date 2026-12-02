@@ -221,5 +221,5 @@ void duc_log(struct duc *duc, duc_log_level lvl, const char *fmt, ...);
 char duc_file_type_char(duc_file_type t);
 char *duc_file_type_name(duc_file_type t);
 
-char *duc_db_type_check(const char *path_db);
+const char *duc_db_type_check(const char *path_db);
 #endif  /* ifndef duc_h */
