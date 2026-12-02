@@ -269,6 +269,17 @@ path which is used by all subcommands
   layout version. When you get this error you have probably upgraded to a
   newer version. Remove the old database file and rebuild the index.
 
+* What does the error 'Database type mismatch' mean?
+
+  Duc is built for one database backend, and `duc --version` shows its name.
+  Before Duc opens an existing database, it reads the start of the file and
+  finds the backend that wrote it; the leveldb backend stores a directory.
+  Duc refuses a database of another backend, or a file that does not start
+  with the header of a known backend, and names the type that it found. It
+  does not change the refused file. Duc reads an empty file as a new
+  database. Use a Duc built for the backend of the database, or remove the
+  database and rebuild the index.
+
 * What does the error 'Database corrupt and not usable' mean?
 
   Duc found a record in the database that is shorter than its layout
