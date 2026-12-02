@@ -1,13 +1,16 @@
 /*
  * Tests for databases that this version of Duc must refuse or report:
  *
+ * - a file of another backend, or of no known backend, which duc_open()
+ *   must refuse before the backend opens it (duc_db_type_check()),
  * - a database with another layout version (duc_db_version),
  * - an unversioned database that already holds indexed paths,
  * - an index report or directory record that is truncated, or that holds
  *   a count above DUC_HISTOGRAM_BUCKETS_MAX or DUC_TOPN_CNT_MAX.
  *
  * The records are encoded here from the layout, not with the buffer_put_*
- * functions, so that the tests do not share mistakes with the code.
+ * functions, and the backend headers from the file formats, so that the
+ * tests do not share mistakes with the code.
  *
  * 'make check' runs this program from the top build directory. The cli_*
  * cases run ./duc from that directory: 'duc info', 'duc histogram' and
@@ -17,11 +20,14 @@
 
 #include "config.h"
 
+#include <dirent.h>
 #include <ftw.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <fcntl.h>
@@ -290,6 +296,72 @@ static void db_file(char *buf, size_t len, const char *name)
 
 
 /*
+ * A directory of its own for one database path, so that a test can see
+ * every file that an open leaves next to the database. The path is
+ * <root>/<name>/db.
+ */
+
+static void db_in_dir(char *buf, size_t len, const char *name)
+{
+	snprintf(buf, len, "%s/%s", root, name);
+	if(mkdir(buf, 0700) != 0) die(buf);
+	snprintf(buf, len, "%s/%s/db", root, name);
+}
+
+
+static void parent_dir(char *buf, size_t len, const char *path)
+{
+	snprintf(buf, len, "%s", path);
+	char *slash = strrchr(buf, '/');
+	if(slash) *slash = '\0';
+}
+
+
+static void write_file(const char *path, const void *data, size_t len)
+{
+	FILE *f = fopen(path, "w");
+	if(f == NULL) die(path);
+	if(len && fwrite(data, 1, len, f) != len) die(path);
+	if(fclose(f) != 0) die(path);
+}
+
+
+static struct bytes read_file(const char *path)
+{
+	struct bytes b = bytes_new();
+	FILE *f = fopen(path, "r");
+	if(f == NULL) die(path);
+	uint8_t buf[4096];
+	size_t n;
+	while((n = fread(buf, 1, sizeof buf, f)) > 0) put_raw(&b, buf, n);
+	fclose(f);
+	return b;
+}
+
+
+static int same_bytes(const struct bytes *a, const struct bytes *b)
+{
+	return a->len == b->len && (a->len == 0 || memcmp(a->data, b->data, a->len) == 0);
+}
+
+
+/* Number of entries in a directory, without '.' and '..' */
+
+static size_t count_entries(const char *path)
+{
+	DIR *d = opendir(path);
+	if(d == NULL) die(path);
+	size_t n = 0;
+	struct dirent *e;
+	while((e = readdir(d)) != NULL) {
+		if(strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0) n++;
+	}
+	closedir(d);
+	return n;
+}
+
+
+/*
  * Database access below duc_open(), to write what an older Duc wrote and
  * to look at what duc_open() left behind
  */
@@ -384,6 +456,262 @@ static void expect_refused(const char *path, const char *what)
 		EXPECT(duc->db == NULL, msg);
 		duc_del(duc);
 	}
+}
+
+
+/*
+ * Backend headers, from the file formats. Each file-based backend writes
+ * its header at the start of the file; leveldb stores a directory.
+ */
+
+struct header {
+	const char *type;
+	size_t len;
+	const uint8_t *bytes;
+};
+
+static const uint8_t kyotocabinet_header[] = {
+	0x4b, 0x43, 0x0a, 0x00, 0x10, 0x0e, 0x06, 0xb4,
+	0x31, 0x08, 0x0a, 0x04, 0x00, 0x00, 0x00, 0x00,
+};
+
+/* Meta page: page number 0, flag P_META, then MDB_MAGIC and version 1 */
+
+static const uint8_t lmdb_header[] = {
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0xde, 0xc0, 0xef, 0xbe, 0x01, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+static const struct header headers[] = {
+	{ "kyotocabinet", sizeof kyotocabinet_header, kyotocabinet_header },
+	{ "tokyocabinet", 13, (const uint8_t *)"ToKyO CaBiNeT" },
+	{ "tkrzw",         8, (const uint8_t *)"TkrzwHDB" },
+	{ "sqlite3",      15, (const uint8_t *)"SQLite format 3" },
+	{ "lmdb",         sizeof lmdb_header, lmdb_header },
+};
+
+#define N_HEADERS (sizeof(headers) / sizeof(headers[0]))
+
+
+/* The header, then bytes that no header holds, to past the header length */
+
+static void write_header_file(const char *path, const struct header *h)
+{
+	struct bytes b = bytes_new();
+	put_raw(&b, h->bytes, h->len);
+	uint8_t fill = 0xa5;
+	size_t i;
+	for(i=0; i<128; i++) put_raw(&b, &fill, 1);
+	write_file(path, b.data, b.len);
+	bytes_free(&b);
+}
+
+
+static const char text_file[] = "This is not a database of any backend.\n"
+                                "It is long enough to hold every header.\n";
+
+
+static void expect_type(const char *path, const char *want, const char *what)
+{
+	const char *type = duc_db_type_check(path);
+	EXPECT(type != NULL && strcmp(type, want) == 0, what);
+	if(type == NULL || strcmp(type, want) != 0) {
+		fprintf(stderr, "  type of %s is '%s', want '%s'\n", path, type ? type : "(null)", want);
+	}
+}
+
+
+/*
+ * duc_open() must refuse the database at path read-only and read-write,
+ * and leave it and its directory as they were
+ */
+
+static void expect_type_refused(const char *path, const char *what)
+{
+	int flags[] = { DUC_OPEN_RO, DUC_OPEN_RW };
+	char dir[DUC_PATH_MAX];
+	size_t i;
+
+	parent_dir(dir, sizeof dir, path);
+
+	struct stat st;
+	if(stat(path, &st) != 0) die(path);
+	int is_dir = S_ISDIR(st.st_mode);
+	struct bytes before = is_dir ? bytes_new() : read_file(path);
+
+	for(i=0; i<sizeof(flags)/sizeof(flags[0]); i++) {
+		char msg[256];
+		snprintf(msg, sizeof msg, "%s, %s", what, flags[i] == DUC_OPEN_RO ? "read-only" : "read-write");
+		duc *duc = duc_new();
+		int r = duc_open(duc, path, flags[i]);
+		EXPECT(r == -1, msg);
+		EXPECT(duc_error(duc) == DUC_E_DB_TYPE_MISMATCH, msg);
+		EXPECT(duc->db == NULL, msg);
+		duc_del(duc);
+
+		EXPECT(count_entries(dir) == 1, "a refused open adds no file next to the database");
+		if(is_dir) {
+			EXPECT(count_entries(path) == 0, "a refused open adds no file to the directory");
+		} else {
+			struct bytes after = read_file(path);
+			EXPECT(same_bytes(&before, &after), "a refused open does not change the file");
+			bytes_free(&after);
+		}
+	}
+
+	bytes_free(&before);
+}
+
+
+/*
+ * Type cases
+ */
+
+static void case_type_check_names_each_backend(void)
+{
+	size_t i;
+	char path[DUC_PATH_MAX], name[64];
+
+	for(i=0; i<N_HEADERS; i++) {
+		snprintf(name, sizeof name, "type-%s", headers[i].type);
+		db_file(path, sizeof path, name);
+		write_header_file(path, &headers[i]);
+		expect_type(path, headers[i].type, "a file with the header of a backend");
+	}
+
+	db_file(path, sizeof path, "type-dir");
+	if(mkdir(path, 0700) != 0) die(path);
+	expect_type(path, "leveldb", "a directory");
+
+	db_file(path, sizeof path, "type-text");
+	write_file(path, text_file, strlen(text_file));
+	expect_type(path, "unknown", "a text file");
+}
+
+
+/*
+ * A file that holds only part of a header is of no backend. Each short
+ * file is checked right after a file with the whole header, so that the
+ * check cannot use bytes that it did not read from the short file.
+ */
+
+static void case_type_check_short_file_is_unknown(void)
+{
+	size_t i, n;
+	char whole[DUC_PATH_MAX], part[DUC_PATH_MAX], msg[128];
+
+	db_file(whole, sizeof whole, "whole");
+	db_file(part, sizeof part, "part");
+
+	for(i=0; i<N_HEADERS; i++) {
+		const struct header *h = &headers[i];
+		write_header_file(whole, h);
+		for(n=1; n<h->len; n++) {
+			snprintf(msg, sizeof msg, "%zu of %zu bytes of the %s header", n, h->len, h->type);
+			expect_type(whole, h->type, "the whole header");
+			write_file(part, h->bytes, n);
+			expect_type(part, "unknown", msg);
+		}
+	}
+}
+
+
+/* The check must close the file: with few file descriptors it still works */
+
+static void case_type_check_closes_the_file(void)
+{
+	char path[DUC_PATH_MAX], msg[64];
+	db_file(path, sizeof path, "closes");
+	write_header_file(path, &headers[0]);
+
+	struct rlimit rl = { 16, 16 };
+	if(setrlimit(RLIMIT_NOFILE, &rl) != 0) die("setrlimit");
+
+	int i;
+	for(i=0; i<64; i++) {
+		const char *type = duc_db_type_check(path);
+		if(type == NULL || strcmp(type, headers[0].type) != 0) {
+			snprintf(msg, sizeof msg, "check number %d of the same file", i + 1);
+			EXPECT(0, msg);
+			break;
+		}
+	}
+}
+
+
+/* A database that this Duc wrote is of its backend, and opens again */
+
+static void case_own_database_has_own_type(void)
+{
+	char path[DUC_PATH_MAX];
+	db_file(path, sizeof path, "own");
+	duc_del(open_rw(path));
+
+	expect_type(path, DB_BACKEND, "a database that this Duc wrote");
+
+	duc *duc = duc_new();
+	EXPECT(duc_open(duc, path, DUC_OPEN_RO) == 0, "open the database again read-only");
+	duc_del(duc);
+}
+
+
+static void case_other_type_is_refused(void)
+{
+	size_t i;
+	char path[DUC_PATH_MAX], name[64], msg[128];
+
+	for(i=0; i<N_HEADERS; i++) {
+		const struct header *h = &headers[i];
+		if(strcmp(h->type, DB_BACKEND) == 0) continue;
+		snprintf(name, sizeof name, "other-%s", h->type);
+		db_in_dir(path, sizeof path, name);
+		write_header_file(path, h);
+		snprintf(msg, sizeof msg, "a %s database", h->type);
+		expect_type_refused(path, msg);
+	}
+
+	db_in_dir(path, sizeof path, "other-text");
+	write_file(path, text_file, strlen(text_file));
+	expect_type_refused(path, "a text file");
+
+	if(strcmp(DB_BACKEND, "leveldb") != 0) {
+		db_in_dir(path, sizeof path, "other-dir");
+		if(mkdir(path, 0700) != 0) die(path);
+		expect_type_refused(path, "a directory");
+	}
+}
+
+
+/* Part of the header of this backend is no database of it */
+
+static void case_short_own_header_is_refused(void)
+{
+	size_t i;
+	char path[DUC_PATH_MAX];
+
+	for(i=0; i<N_HEADERS; i++) {
+		const struct header *h = &headers[i];
+		if(strcmp(h->type, DB_BACKEND) != 0) continue;
+		db_in_dir(path, sizeof path, "short-own");
+		write_file(path, h->bytes, h->len - 1);
+		expect_type_refused(path, "a file with part of the header of this backend");
+	}
+}
+
+
+static void case_empty_file_is_a_new_database(void)
+{
+	char path[DUC_PATH_MAX];
+	db_file(path, sizeof path, "empty-file");
+	write_file(path, "", 0);
+
+	duc *duc = duc_new();
+	EXPECT(duc_open(duc, path, DUC_OPEN_RW) == 0, "open an empty file read-write");
+	duc_del(duc);
+
+	EXPECT(stored_version_is(path, DUC_DB_VERSION), "the empty file holds the layout version");
 }
 
 
@@ -811,6 +1139,39 @@ static void case_cli_truncated_report_is_corrupt(void)
 }
 
 
+static void case_cli_other_type_is_refused(void)
+{
+	const struct header *h = &headers[0];
+	if(strcmp(h->type, DB_BACKEND) == 0) h = &headers[1];
+
+	char path[DUC_PATH_MAX];
+	db_in_dir(path, sizeof path, "cli-other");
+	write_header_file(path, h);
+	struct bytes before = read_file(path);
+
+	expect_cli_errors(path, "Database type mismatch");
+
+	char *index[] = { "duc", "index", "-d", path, indexed_path, NULL };
+	expect_cli_error(index, "Database type mismatch");
+
+	struct bytes after = read_file(path);
+	EXPECT(same_bytes(&before, &after), "the refused file is not changed");
+	char dir[DUC_PATH_MAX];
+	parent_dir(dir, sizeof dir, path);
+	EXPECT(count_entries(dir) == 1, "the refused open adds no file next to the database");
+	bytes_free(&before);
+	bytes_free(&after);
+
+	/* The error names the type that was found and the type of this Duc */
+
+	char err[4096];
+	char *info[] = { "duc", "info", "-d", path, NULL };
+	run_duc(info, err, sizeof err);
+	EXPECT(strstr(err, h->type) != NULL, "the error names the type that was found");
+	EXPECT(strstr(err, DB_BACKEND) != NULL, "the error names the type of this Duc");
+}
+
+
 /*
  * Runner
  */
@@ -823,6 +1184,13 @@ struct test {
 #define TEST(fn) { #fn, case_ ## fn }
 
 static const struct test tests[] = {
+	TEST(type_check_names_each_backend),
+	TEST(type_check_short_file_is_unknown),
+	TEST(type_check_closes_the_file),
+	TEST(own_database_has_own_type),
+	TEST(other_type_is_refused),
+	TEST(short_own_header_is_refused),
+	TEST(empty_file_is_a_new_database),
 	TEST(fresh_database_is_stamped),
 	TEST(empty_unversioned_database_opens),
 	TEST(other_version_is_refused),
@@ -834,6 +1202,7 @@ static const struct test tests[] = {
 	TEST(truncated_dir_record_is_corrupt),
 	TEST(cli_duc_1_4_database_is_refused),
 	TEST(cli_truncated_report_is_corrupt),
+	TEST(cli_other_type_is_refused),
 };
 
 
