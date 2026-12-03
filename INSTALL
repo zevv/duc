@@ -31,6 +31,17 @@ To get the required dependencies on Debian or Ubuntu, run:
       build-essential libtkrzw-dev tkrzw-doc tkrzw-utils libzstd-dev
 
 
+To get the required dependencies on SLES/openSUSE, run:
+
+    $ sudo zypper install ncurses-devel cairo-devel pango-devel gcc make \
+      sqlite3-devel
+
+  The tkrzw database backend is not available in the SLES/openSUSE
+  default repositories, so build with the sqlite3 backend instead:
+
+    $ ./configure --with-db-backend=sqlite3
+
+
   On older RHEL or CentOS systems, you need to do:
 
     $ sudo yum install pango-devel cairo-devel tokyocabinet-devel
